@@ -1,5 +1,13 @@
 [
   {
+    "date": "12/20/2026",
+    "change": "A new look for the whole site: spin through the covers to pick a song (wheel, carousel, rack or wall), then name who sings each line on the lyrics themselves. Results don't give away lines you haven't got yet. Prefer the old one? <strong>Classic</strong> is at the top of every page, and it switches mid-song without losing your picks"
+  },
+  {
+    "date": "12/20/2026",
+    "change": "Fixed Home and Domino (Seventeen), HOLD ME TIGHT (TWICE) and For You (Stray Kids) opening with another group's lyrics and singers. Songs that were listed twice now show once, and your finished plays count toward the one that stays"
+  },
+  {
     "date": "09/27/2026",
     "change": "Play page: added playback speed (<code>S</code> for 0.5x/0.75x/1x) and a loop-the-current-line practice tool (<code>L</code>), plus an end-of-song results card (<code>R</code>) with per-member accuracy bars, a new-best badge, and shareable Wordle-style result text"
   },

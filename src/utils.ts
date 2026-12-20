@@ -34,10 +34,19 @@ export function parseURLParams(querystring: string): Record<string, string> {
   const urlParams: Record<string, string> = {};
   const pl = /\+/g;
   const search = /([^&=]+)=?([^&]*)/g;
-  const decode = (s: string) => decodeURIComponent(s.replace(pl, ' '));
+  const decode = (s: string) => {
+    const text = s.replace(pl, ' ');
+    try { return decodeURIComponent(text); } catch { return text; }
+  };
   let match: RegExpExecArray | null;
   while ((match = search.exec(querystring)) !== null) {
     urlParams[decode(match[1])] = decode(match[2]);
   }
   return urlParams;
+}
+
+/** Array.prototype.findLastIndex, which older Safari doesn't have. */
+export function findLastIndex<T>(arr: T[], test: (item: T) => boolean): number {
+  for (let i = arr.length - 1; i >= 0; i--) if (test(arr[i])) return i;
+  return -1;
 }

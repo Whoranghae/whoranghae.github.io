@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach } from 'vitest';
-import { playResolver, isLineRight, gradePlay, histDate, formatHistDate } from './hist';
+import { playResolver, isLineRight, isPerfectPlay, linePosition, gradePlay, histDate, formatHistDate, withoutRecords } from './hist';
 import {
   loadHistory, saveHistory, loadChoicesForSong, saveChoicesForSong,
   exportProfileDoc, importProfileDoc, setStorage, type HistRecord,
@@ -39,6 +39,25 @@ const SONGS = [
 describe('playResolver', () => {
   const resolve = playResolver(SONGS);
 
+  it('keeps plays with the song that was played when two shared an id', () => {
+    const r = playResolver([
+      { id: 'domino', name: 'Domino' },
+      { id: 'stray-kids-domino', name: 'DOMINO', formerId: 'domino' },
+    ]);
+    expect(r({ songId: 'domino', songName: 'DOMINO\r' })?.id).toBe('stray-kids-domino');
+    expect(r({ songId: 'domino', songName: 'Domino' })?.id).toBe('domino');
+  });
+
+  it('counts plays of a second copy for the listed song', () => {
+    const r = playResolver([
+      { id: 'nice', name: 'Very Nice', hidden: true, sameAs: 'very-nice' },
+      { id: 'very-nice', name: 'Very Nice' },
+    ]);
+    expect(r({ songId: 'nice', songName: 'Very Nice' })?.id).toBe('very-nice');
+    // Saved before ids were, with the stray line ending some names had.
+    expect(r({ songName: 'Very Nice\r' })?.id).toBe('very-nice');
+  });
+
   it('resolves by id first', () => {
     expect(resolve({ songId: 'yozora-test', songName: YOZORA })?.id).toBe('yozora-test');
     expect(resolve({ songId: 'aozora', songName: 'Old Title' })?.id).toBe('aozora');
@@ -76,6 +95,18 @@ describe('grading', () => {
     expect(gradePlay([[[1], [1]], [[2], [3]], [[], [4]], [[1, 2], [1, 2]]]))
       .toEqual({ total: 4, attempted: 3, correct: 2 });
     expect(gradePlay([])).toEqual({ total: 0, attempted: 0, correct: 0 });
+  });
+});
+
+describe('withoutRecords', () => {
+  const rec = (songId: string, pick: number) => ({ date: '2026-06-01', songName: songId, songId, slots: [[[pick], [1]]] as [number[], number[]][] });
+  it('takes out one entry per record, leaving an equal earlier play', () => {
+    const hist = [rec('a', 1), rec('b', 1), rec('a', 1)];
+    expect(withoutRecords(hist, [rec('a', 1)])).toEqual([rec('a', 1), rec('b', 1)]);
+    expect(hist).toHaveLength(3);
+  });
+  it('ignores a record that is no longer there', () => {
+    expect(withoutRecords([rec('a', 1)], [rec('a', 2)])).toEqual([rec('a', 1)]);
   });
 });
 
@@ -200,5 +231,21 @@ describe('history storage', () => {
   it('import still rejects a malformed incoming record', () => {
     const doc = { kind: 'bubudesuwho-profile', data: { hist: JSON.stringify([['d', 'A', [], 7]]) } };
     expect(() => importProfileDoc(doc)).toThrow('Bad hist entry shape.');
+  });
+});
+
+describe('one line answered in Bubudle', () => {
+  const rec: HistRecord = { date: '2026-12-18', songName: 'Yozora', songId: 'yozora', slots: [[[1], [1]]], line: 3 };
+  beforeEach(installLocalStorage);
+
+  it('keeps its position, in a record older builds still accept', () => {
+    expect(saveHistory(rec)).toBe(true);
+    expect(loadHistory()).toEqual([rec]);
+    expect(linePosition(loadHistory()[0], 0)).toBe(3);
+    expect(JSON.parse(store.get('hist')!)[0]).toHaveLength(4);
+  });
+  it('is never a perfect play of the song', () => {
+    expect(isPerfectPlay(rec)).toBe(false);
+    expect(isPerfectPlay({ slots: rec.slots })).toBe(true);
   });
 });

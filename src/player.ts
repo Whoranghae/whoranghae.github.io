@@ -4,6 +4,8 @@ export interface PlayerCallbacks {
   onTick: (currentTime: number, duration: number, didSeek: boolean) => void;
   /** Playback reached the end of the track on its own (not stop/pause). */
   onEnd?: () => void;
+  /** The current track couldn't be loaded from any source. */
+  onError?: () => void;
 }
 
 let howl: Howl | null = null;
@@ -37,6 +39,9 @@ let _pendingSeek: number | null = null;
 // fails to load. Tried at most once per song so a genuine 404 can't loop.
 let _fallback: { ogg: string; m4a: string } | null = null;
 let _triedFallback = false;
+// The track to start over from once every source has failed.
+let _primary: { ogg: string; m4a: string } | null = null;
+let _failed = false;
 
 // Bubudle only ever plays a few seconds of each track, so it asks for
 // metadata-only preload instead of buffering the whole file up front.
@@ -46,20 +51,23 @@ export function setPreload(preload: boolean | 'metadata'): void {
   _preload = preload;
 }
 
-// Sources of the current track, kept so release() can drop the audio element
-// and the next play() rebuild it.
-let _src: { ogg: string; m4a: string } | null = null;
-
-function makeHowl(ogg: string, m4a: string): Howl {
-  _src = { ogg, m4a };
-  const h = new Howl({
+function newHowl(ogg: string, m4a: string, preload: boolean | 'metadata'): Howl {
+  return new Howl({
     src: [ogg, m4a],
     format: ['ogg', 'm4a'],
     html5: true,
-    preload: _preload,
+    preload,
     volume: _volume,
     rate: _rate,
   });
+}
+
+function makeHowl(ogg: string, m4a: string): Howl {
+  return adopt(newHowl(ogg, m4a, _preload));
+}
+
+/** Make `h` the current track: the end, deferred-seek and fallback handlers. */
+function adopt(h: Howl): Howl {
   h.on('end', () => callbacks?.onEnd?.());
   h.on('play', () => {
     if (_pendingSeek === null) return;
@@ -68,7 +76,11 @@ function makeHowl(ogg: string, m4a: string): Howl {
     _pendingSeek = null;
   });
   h.on('loaderror', () => {
-    if (_triedFallback || !_fallback) return;
+    if (_triedFallback || !_fallback) {
+      _failed = true;
+      callbacks?.onError?.();
+      return;
+    }
     _triedFallback = true;
     const fb = _fallback;
     const wasPlaying = h.playing();
@@ -89,21 +101,115 @@ export function loadSong(ogg: string, m4a: string, fallback?: { ogg: string; m4a
   _pendingSeek = null;
   _fallback = fallback ?? null;
   _triedFallback = false;
-  howl = makeHowl(ogg, m4a);
+  _primary = { ogg, m4a };
+  _failed = false;
+  const ready = prepared.get(ogg);
+  prepared.delete(ogg);
+  if (ready && ready.state() !== 'unloaded') {
+    ready.volume(_volume);
+    ready.rate(_rate);
+    howl = adopt(ready);
+  } else {
+    howl = makeHowl(ogg, m4a);
+  }
+  currentOgg = ogg;
+  settleLater();
 }
 
-/** Unload the audio element so the browser stops buffering the rest of the
- *  track (Bubudle plays a few seconds, then idles on a paused element that keeps
- *  downloading). The next play() reloads it from the same source. */
-export function release(): void {
-  if (!howl) return;
-  howl.unload();
-  howl = null;
+// ─── Prepared tracks ─────────────────────────────────────────────
+// Bubudle warms the clips you're likely to open next (Infinite's next puzzle,
+// the neighbouring dailies) so they start without a network wait. Each is a
+// paused, metadata-only element already seeked to its clip, which makes the
+// browser fetch just the bytes around it; loadSong() takes it over as is.
+
+export interface PrepareTarget {
+  ogg: string;
+  m4a: string;
+  /** Where playback will start, in seconds. */
+  at: number;
+}
+
+/** Browsers cap live media elements (Howler pools 10); this plus the current track stays under that. */
+export const PREPARE_LIMIT = 5;
+const SETTLE_MS = 2500;
+
+const prepared = new Map<string, Howl>();
+let currentOgg: string | null = null;
+// The current track gets the network first: preparing waits until it has
+// started playing, finished loading, or had SETTLE_MS to itself.
+let settled = true;
+let settleTimer: ReturnType<typeof setTimeout> | null = null;
+let wanted: PrepareTarget[] = [];
+
+function settleLater(): void {
+  if (howl?.state() === 'loaded') { settled = false; settle(); return; }
+  settled = false;
+  if (settleTimer !== null) clearTimeout(settleTimer);
+  settleTimer = setTimeout(settle, SETTLE_MS);
+  howl?.once('play', settle);
+  howl?.once('load', settle);
+}
+
+function settle(): void {
+  if (settled) return;
+  settled = true;
+  if (settleTimer !== null) clearTimeout(settleTimer);
+  settleTimer = null;
+  applyPrepared();
+}
+
+/**
+ * Keep exactly these tracks warm, most wanted first; the first PREPARE_LIMIT
+ * count. Tracks already warm are kept, ones no longer wanted are dropped.
+ */
+export function prepare(targets: PrepareTarget[]): void {
+  const seen = new Set<string>();
+  wanted = targets.filter((t) => !seen.has(t.ogg) && seen.add(t.ogg)).slice(0, PREPARE_LIMIT);
+  if (settled) applyPrepared();
+}
+
+function applyPrepared(): void {
+  const keep = new Set(wanted.map((t) => t.ogg).filter((o) => o !== currentOgg));
+  for (const [ogg, h] of prepared) {
+    if (!keep.has(ogg)) { h.unload(); prepared.delete(ogg); }
+  }
+  for (const t of wanted) {
+    if (!keep.has(t.ogg) || prepared.has(t.ogg)) continue;
+    prepared.set(t.ogg, warm(t));
+  }
+}
+
+function warm(t: PrepareTarget): Howl {
+  const h = newHowl(t.ogg, t.m4a, 'metadata');
+  // Howler only applies a seek once the track can play through, which a
+  // metadata-only element never reaches by itself; seeking the element as soon
+  // as its metadata is in is what gets the clip's bytes fetched. Not once:
+  // Howler's audio unlock on the first tap calls load() on every element,
+  // which throws the seek away, so it's redone while the track is still waiting.
+  const node = (h as unknown as { _sounds?: { _node?: HTMLMediaElement }[] })._sounds?.[0]?._node;
+  if (node) {
+    node.addEventListener('loadedmetadata', () => {
+      if (prepared.get(t.ogg) === h) node.currentTime = t.at;
+    });
+  } else {
+    h.seek(t.at);
+  }
+  h.once('loaderror', () => {
+    if (prepared.get(t.ogg) === h) prepared.delete(t.ogg);
+    h.unload();
+  });
+  return h;
 }
 
 export function play(seekTo?: number): void {
-  if (!howl && _src) howl = makeHowl(_src.ogg, _src.m4a);
   if (!howl) return;
+  // A failed element never loads by itself, so pressing play again retries.
+  if (_failed && _primary) {
+    _failed = false;
+    _triedFallback = false;
+    howl.unload();
+    howl = makeHowl(_primary.ogg, _primary.m4a);
+  }
   if (seekTo !== undefined) {
     _seekPending = true;
     const wasPlaying = howl.playing();
@@ -201,5 +307,11 @@ export function destroyPlayer(): void {
   if (animFrameId !== null) cancelAnimationFrame(animFrameId);
   if (howl) howl.unload();
   howl = null;
-  _src = null;
+  currentOgg = null;
+  for (const h of prepared.values()) h.unload();
+  prepared.clear();
+  wanted = [];
+  if (settleTimer !== null) clearTimeout(settleTimer);
+  settleTimer = null;
+  settled = true;
 }

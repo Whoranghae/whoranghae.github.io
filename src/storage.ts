@@ -1,3 +1,5 @@
+import { findLastIndex } from './utils';
+
 const MAXHIST = 10000;
 
 export function hasLocalStorage(): boolean {
@@ -38,10 +40,15 @@ export interface HistRecord {
    *  back to the name for those. */
   songId?: string;
   slots: [number[], number[]][];
+  /** Set on a single line answered in Bubudle: its position in a play-page play
+   *  of the song, -1 if unknown. Such a record is not a play of the song. */
+  line?: number;
 }
 
 // On-disk shape. The song id rides at the end so older builds, which only
-// read the first three fields, still understand newer records.
+// read the first three fields, still understand newer records. A Bubudle line
+// is marked inside the id ("yozora#3"): older builds drop a record with more
+// fields, but don't find that id and go by the name.
 type HistSlots = [number[], number[]][];
 type HistTuple = [string, string, HistSlots] | [string, string, HistSlots, string];
 
@@ -67,21 +74,49 @@ function writeHistTuples(arr: HistTuple[]): boolean {
 
 /** Never throws: corrupt storage reads as empty and malformed records are dropped. */
 export function loadHistory(): HistRecord[] {
-  return readHistTuples().map(([date, songName, slots, songId]) =>
-    songId ? { date, songName, songId, slots } : { date, songName, slots });
+  return readHistTuples().map(([date, songName, slots, storedId]) => {
+    if (!storedId) return { date, songName, slots };
+    const [songId, line] = storedId.split('#');
+    return line ? { date, songName, songId, slots, line: Number(line) } : { date, songName, songId, slots };
+  });
 }
 
-export function saveHistory(record: HistRecord): boolean {
+function toTuple({ date, songName, slots, songId, line }: HistRecord): HistTuple {
+  if (!songId) return [date, songName, slots];
+  return [date, songName, slots, line === undefined ? songId : `${songId}#${line}`];
+}
+
+/** Add a record, or put it in place of one saved earlier (`replaces`). One
+ *  that's gone by now (trimmed, or wiped in another tab) is simply added. */
+export function saveHistory(record: HistRecord, replaces?: HistRecord): boolean {
   const arr = readHistTuples();
-  arr.push(record.songId
-    ? [record.date, record.songName, record.slots, record.songId]
-    : [record.date, record.songName, record.slots]);
+  if (replaces) {
+    const old = JSON.stringify(toTuple(replaces));
+    const at = findLastIndex(arr, (t) => JSON.stringify(t) === old);
+    if (at >= 0) arr.splice(at, 1);
+  }
+  // At the end either way: array order is play order.
+  arr.push(toTuple(record));
   return writeHistTuples(arr);
 }
 
 /** Never throws; entries that aren't number arrays are dropped. */
 export function loadChoicesForSong(songId: string): Record<string, number[]> {
-  const raw = getStorage(songId + '-selections');
+  return readLineMap(songId + '-selections');
+}
+
+/** The picks that were last checked, per line. A pick not in here hasn't been
+ *  checked, so nothing may be said about it. */
+export function loadCheckedForSong(songId: string): Record<string, number[]> {
+  return readLineMap(songId + '-checked');
+}
+
+export function saveCheckedForSong(songId: string, checked: Record<string, number[]>): boolean {
+  return setStorage(songId + '-checked', JSON.stringify(checked));
+}
+
+function readLineMap(key: string): Record<string, number[]> {
+  const raw = getStorage(key);
   if (!raw) return {};
   let parsed: unknown;
   try { parsed = JSON.parse(raw); } catch { return {}; }
@@ -117,7 +152,9 @@ export type WhosingsResults = Record<string, { last: WhosingsRun; best?: Whosing
 
 export function loadWhosingsResults(): WhosingsResults {
   try {
-    return JSON.parse(getStorage('whosings-results') || '{}') as WhosingsResults;
+    const parsed: unknown = JSON.parse(getStorage('whosings-results') || '{}');
+    if (!parsed || typeof parsed !== 'object') return {};
+    return Object.fromEntries(Object.entries(parsed as WhosingsResults).filter(([, r]) => r?.last));
   } catch {
     return {};
   }
@@ -167,7 +204,8 @@ export function loadMasteryCache(): MasteryCacheEntry[] {
   const raw = getStorage('mastery-cache');
   if (!raw) return [];
   try {
-    return JSON.parse(raw) as MasteryCacheEntry[];
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((e) => e && typeof e === 'object') : [];
   } catch {
     return [];
   }
@@ -187,9 +225,9 @@ const PROFILE_STATIC_KEYS = new Set<string>([
   'autoscroll', 'themed', 'hints', 'inline', 'diff', 'calls', 'callSFX', 'jpLyrics', 'lyrics',
   'playbackRate',
   // App-wide preferences
-  'theme', 'palette', 'volume',
+  'theme', 'palette', 'volume', 'ui',
   // Menu state
-  'group', 'sort', 'groupBy', 'groupBySubunit', 'menu-filter', 'fav-songs',
+  'group', 'sort', 'groupBy', 'groupBySubunit', 'menu-filter', 'fav-songs', 'select-layout', 'select-preview', 'nx-sizes',
   // Bubudle settings
   'bubudle-mode', 'bubudle-diff', 'bubudle-sdiff', 'bubudle-daily-scope', 'bubudle-infinite-all',
   'bubudle-count-progress',
@@ -198,6 +236,7 @@ const PROFILE_STATIC_KEYS = new Set<string>([
 function shouldExportKey(key: string): boolean {
   if (PROFILE_STATIC_KEYS.has(key)) return true;
   if (key.endsWith('-selections')) return true;          // <songId>-selections
+  if (key.endsWith('-checked')) return true;             // <songId>-checked
   if (key.startsWith('bubudle-daily-')) return true;     // bubudle-daily-<scope>-<date>
   if (key.startsWith('bubudle-subunits-')) return true;  // bubudle-subunits-<group>
   return false;

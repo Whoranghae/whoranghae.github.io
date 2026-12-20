@@ -4,17 +4,21 @@
 // module only owns DOM and player wiring.
 
 import './play-extras.css';
-import { Song, Slot } from './types';
+import { MenuSong, Song, Slot } from './types';
 import { toTimeStr } from './utils';
 import { memberName } from './groups';
 import * as player from './player';
 import { prefs } from './prefs';
-import { loadHistory, HistRecord } from './storage';
+import { loadHistory } from './storage';
 import { loadIndex } from './config';
-import { playResolver } from './hist';
+import { playResolver, withoutRecords, type PlayResolver } from './hist';
 import { trapTab } from './focus-trap';
+import { countUp, EASE, reducedMotion } from './motion';
+import { penlightWave } from './penlights';
+import { setPressed } from './a11y';
+import { uiMode } from './ui-mode';
 import {
-  state, checkChoices, getDiffLabel, getSongTitle, getGroupColors,
+  state, changed, checkChoices, getDiffLabel, getSongTitle, getGroupColors, runRecords,
 } from './game';
 import {
   scoreLines, bestFromHistory, buildResultShareText, SongResult,
@@ -40,8 +44,7 @@ let loopRestartedAt = 0;
 const LOOP_SEEK_GRACE_MS = 400;
 
 // Per-song session info for the results card.
-let songHist: HistRecord[] = [];
-let selectedId: string | null = null;
+let songOf: PlayResolver<MenuSong> | null = null;
 let firstPlayAt: number | null = null;
 
 export function initPlayExtras(h: PlayExtrasHooks): void {
@@ -49,7 +52,7 @@ export function initPlayExtras(h: PlayExtrasHooks): void {
   applyRate(normalizeRate(prefs.playbackRate.get()));
 
   document.getElementById('rate-button')?.addEventListener('click', cycleRate);
-  document.getElementById('loop-button')?.addEventListener('click', toggleLoop);
+  document.getElementById('loop-button')?.addEventListener('click', () => toggleLoop());
   document.getElementById('results-button')?.addEventListener('click', () => showResults());
   document.getElementById('help-button')?.addEventListener('click', toggleHelp);
 
@@ -77,22 +80,20 @@ export function initPlayExtras(h: PlayExtrasHooks): void {
 }
 
 // ─── Song lifecycle ────────────────────────────────────────────────
-export function onSongSelected(song: Song): void {
+export function onSongSelected(): void {
   clearLoop();
   hideOverlays();
   firstPlayAt = null;
-  // Snapshot before this visit's Check presses append to `hist`, so "new
-  // best" compares against earlier sessions rather than the run itself.
-  // Resolving needs the catalog (older records only carry a name, which a
-  // hidden variant may share); it's already loaded, so this settles at once.
-  const hist = loadHistory();
-  songHist = [];
-  selectedId = song.id;
-  void loadIndex().then((songs) => {
-    if (selectedId !== song.id) return;
-    const resolve = playResolver(songs);
-    songHist = hist.filter((r) => resolve(r)?.id === song.id);
-  });
+  // Older records only carry a name, which a hidden variant may share, so
+  // telling whose they are takes the catalog. It's loaded by now.
+  void loadIndex().then((songs) => { songOf ??= playResolver(songs); });
+}
+
+/** Best score at this line count before the run being played, so a "new best"
+ *  isn't measured against itself. */
+function bestBefore(total: number): number | null {
+  const id = state.song?.id;
+  return bestFromHistory(withoutRecords(loadHistory(), runRecords()).filter((r) => songOf?.(r)?.id === id), total);
 }
 
 export function onTick(time: number, didSeek: boolean): void {
@@ -136,7 +137,7 @@ function applyRate(rate: number): void {
   }
 }
 
-function cycleRate(): void {
+export function cycleRate(): void {
   const rate = nextRate(player.getRate());
   applyRate(rate);
   prefs.playbackRate.set(rate);
@@ -159,22 +160,34 @@ function slotAtPlayhead(): Slot | null {
   return best ?? slots[0] ?? null;
 }
 
-function toggleLoop(): void {
+/** Loop a line (the one at the playhead unless given), or stop looping. */
+export function toggleLoop(line?: Slot): void {
   if (loop) { clearLoop(); return; }
-  const slot = slotAtPlayhead();
+  const slot = line ?? slotAtPlayhead();
   if (!slot) return;
   loop = { slot, range: [slot.range[0], slot.range[1]] };
   slot.element?.classList.add('px-looping');
-  document.getElementById('loop-button')?.classList.add('active');
+  setPressed(document.getElementById('loop-button'), true);
   loopRestartedAt = performance.now();
   player.play(loopStart(loop.range));
   hooks.syncPlayPause();
 }
 
-function clearLoop(): void {
-  loop?.slot.element?.classList.remove('px-looping');
+export function loopedSlot(): Slot | null {
+  return loop?.slot ?? null;
+}
+
+/** Stop looping if the song is being sent somewhere outside the loop. */
+export function leaveLoop(time: number): void {
+  if (loop && loopAction(time, loop.range, true) === 'clear') clearLoop();
+}
+
+export function clearLoop(): void {
+  if (!loop) return;
+  loop.slot.element?.classList.remove('px-looping');
   loop = null;
-  document.getElementById('loop-button')?.classList.remove('active');
+  setPressed(document.getElementById('loop-button'), false);
+  changed();
 }
 
 // ─── Overlays ──────────────────────────────────────────────────────
@@ -227,13 +240,26 @@ const SHORTCUTS: [string, string][] = [
   ['Esc', 'Close'],
 ];
 
-function toggleHelp(): void {
+const SHORTCUTS_NEW_LOOK: [string, string][] = [
+  ['Space', 'Play / pause'],
+  ['← / →', 'Seek back / forward 2s'],
+  ['↑ / ↓', 'Previous / next line'],
+  ['1-9', 'Toggle a member on the selected line'],
+  ['C / Enter', 'Check the selected line'],
+  ['V', 'Show or hide who sings the selected line'],
+  ['S', 'Playback speed (0.5x / 0.75x / 1x)'],
+  ['L', 'Loop the selected line'],
+  ['R', 'Check everything and see how it went'],
+  ['?', 'This help'],
+];
+
+export function toggleHelp(): void {
   const el = overlay('px-help');
   if (!el.hidden) { hideOverlays(); return; }
   el.replaceChildren(card('Keyboard shortcuts', (body) => {
     const dl = document.createElement('dl');
     dl.className = 'px-keys';
-    for (const [key, what] of SHORTCUTS) {
+    for (const [key, what] of uiMode() === 'new' ? SHORTCUTS_NEW_LOOK : SHORTCUTS) {
       const dt = document.createElement('dt');
       for (const part of key.split(' / ')) {
         if (dt.childNodes.length) dt.append(' / ');
@@ -275,6 +301,22 @@ function card(title: string, fill: (body: HTMLElement) => void): HTMLElement {
 }
 
 // ─── Results ───────────────────────────────────────────────────────
+/** Best earlier score at this line count, and how long this visit has run. */
+export function runInfo(total: number): { best: number | null; seconds: number | null } {
+  return {
+    best: bestBefore(total),
+    seconds: firstPlayAt === null ? null : (Date.now() - firstPlayAt) / 1000,
+  };
+}
+
+/** Clear the picks and play from the top. */
+export function replay(): void {
+  hooks.resetChoices();
+  firstPlayAt = null;
+  player.play(0);
+  hooks.syncPlayPause();
+}
+
 function showResults(): void {
   const song = state.song;
   if (!song) return;
@@ -284,7 +326,7 @@ function showResults(): void {
   if (slots.some((s) => s.choices.length > 0)) checkChoices();
 
   const result = scoreLines(slots.map((s) => ({ choices: s.choices, ans: s.ans })));
-  const prevBest = bestFromHistory(songHist, result.total);
+  const prevBest = bestBefore(result.total);
   const newBest = prevBest !== null && result.correct > prevBest;
 
   const el = overlay('px-results');
@@ -319,6 +361,31 @@ function showResults(): void {
     body.append(actionsEl(song, result, newBest));
   }));
   showOverlay(el);
+  playResultsIn(el, result);
+}
+
+/** The card is already complete when this runs; it only plays on top. */
+function playResultsIn(el: HTMLElement, result: SongResult): void {
+  if (reducedMotion()) return;
+  // The card itself takes 220 ms to pop in, so bars that started with it would
+  // be nearly full before anyone saw them.
+  const afterPop = 150;
+  el.querySelectorAll<HTMLElement>('.px-bar-fill').forEach((bar, i) => {
+    bar.animate([{ transform: 'scaleX(0)' }, { transform: 'none' }],
+      { duration: 450, delay: afterPop + i * 40, easing: EASE.out, fill: 'backwards' });
+  });
+  const pct = el.querySelector<HTMLElement>('.px-pct');
+  if (pct) countUp(pct, result.pct, 600, '%');
+  el.querySelector<HTMLElement>('.px-badge-best')?.animate([
+    { opacity: 0, transform: 'scale(1.6) rotate(-8deg)' },
+    { opacity: 1, offset: 0.4 },
+    { opacity: 1, transform: 'rotate(-4deg)' },
+  ], { duration: 300, delay: 500, easing: EASE.pop, fill: 'backwards' });
+  if (result.total > 0 && result.correct === result.total) {
+    const colors = getGroupColors(state.group);
+    const lights = result.members.map((m) => colors[m.id]).filter(Boolean);
+    setTimeout(() => { if (!el.hidden) penlightWave(lights); }, 300);
+  }
 }
 
 function gridEl(result: SongResult): HTMLElement {
@@ -388,10 +455,7 @@ function actionsEl(song: Song, result: SongResult, newBest: boolean): HTMLElemen
   });
   btn('Replay', 'btn-default', () => {
     hideOverlays();
-    hooks.resetChoices();
-    firstPlayAt = null;
-    player.play(0);
-    hooks.syncPlayPause();
+    replay();
   });
   btn('Next song', 'btn-primary', () => {
     const next = nextSongId(song.id);
@@ -413,7 +477,7 @@ function nextSongId(current: string): string | null {
   return ids[(i + 1) % ids.length];
 }
 
-function copyText(text: string, done: () => void): void {
+export function copyText(text: string, done: () => void): void {
   const fallback = () => {
     const ta = document.createElement('textarea');
     ta.value = text;

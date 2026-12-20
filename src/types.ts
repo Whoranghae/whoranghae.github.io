@@ -182,6 +182,10 @@ export interface MenuSong {
   group: GroupName;
   menu?: GroupName;
   hidden?: boolean;
+  /** On a hidden second copy: the id of the listed song its saved plays count for. */
+  sameAs?: string;
+  /** An id this song once shared with another; see playResolver. */
+  formerId?: string;
   note?: 'unsynced';
   subunit?: string;
   album?: string;
@@ -232,6 +236,8 @@ export interface GameState {
    *  by the bubudle "count toward song progress" toggle. Defaults to true so
    *  the play page always records. */
   recordProgress: boolean;
+  /** `slots` holds one line of the song (Bubudle), not the whole song. */
+  oneLineBoard: boolean;
   jpLyrics: boolean;
   controls: {
     lastSlotScroll: number;

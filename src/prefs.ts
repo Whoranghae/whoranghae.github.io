@@ -22,7 +22,10 @@ function boolPref(key: string, def: boolean): Pref<boolean> {
 
 function numPref(key: string, def: number, parse: (s: string) => number): Pref<number> {
   return {
-    get: () => { const v = getStorage(key); return v == null ? def : parse(v); },
+    get: () => {
+      const v = parse(getStorage(key) ?? '');
+      return Number.isFinite(v) ? v : def;
+    },
     set: (v) => { setStorage(key, String(v)); },
   };
 }
@@ -34,6 +37,17 @@ function enumPref<A extends string, B extends string>(key: string, on: A, off: B
     set: (v) => { setStorage(key, v); },
   };
 }
+
+/** One of a list of strings; anything else reads as the first. */
+function choicePref<T extends string>(key: string, options: readonly T[]): Pref<T> {
+  return {
+    get: () => options.find((o) => o === getStorage(key)) ?? options[0],
+    set: (v) => { setStorage(key, v); },
+  };
+}
+
+export const SELECT_LAYOUTS = ['wheel', 'carousel', 'rack', 'wall'] as const;
+export type SelectLayout = (typeof SELECT_LAYOUTS)[number];
 
 export const prefs = {
   // play.html toggles
@@ -50,7 +64,12 @@ export const prefs = {
   volume: numPref('volume', 0.3, parseFloat),
   playbackRate: numPref('playbackRate', 1, parseFloat),
 
+  // song select (new look)
+  selectLayout: choicePref('select-layout', SELECT_LAYOUTS),
+  selectPreview: boolPref('select-preview', false),
+
   // app-wide toggles
   palette: enumPref('palette', 'official', 'default'),
   theme: enumPref('theme', 'dark', 'light'),
+  ui: enumPref('ui', 'classic', 'new'),
 };

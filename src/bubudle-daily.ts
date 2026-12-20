@@ -54,6 +54,15 @@ export const ARCHIVE_START = '2026-04-25';
  */
 export const ROTATION_START = '2026-08-26';
 
+/**
+ * First day of the spotlight rule in walkRotation: no song twice in a week, and
+ * about one day in two drawn from one-singer lines of singles. Set past the
+ * week already queued on X, and every day before it is pinned in the manifest,
+ * so nothing anyone has seen or been sent changes. See
+ * plans/daily-spotlight-pick-2026-12-17.md for the rollout order.
+ */
+export const SPOTLIGHT_START = '2026-12-28';
+
 const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Parse a YYYY-MM-DD as UTC midnight, so day arithmetic never crosses a zone. */
@@ -82,6 +91,28 @@ export function clampDailyDate(raw: string | null, today: string, start = ARCHIV
   return raw;
 }
 
+export interface DailyRef {
+  scope: DailyScope;
+  date: string;
+}
+
+/**
+ * The dailies a visitor on `current` is likeliest to open next, most likely
+ * first: the same day in every other scope, then this scope a day either side,
+ * then the other scopes a day either side. Days outside the archive (before
+ * ARCHIVE_START, after today) are left out, as is `current` itself.
+ */
+export function dailyNeighbors(current: DailyRef, scopes: DailyScope[], today: string, start = ARCHIVE_START): DailyRef[] {
+  const here = scopeKey(current.scope);
+  const others = scopes.filter((s) => scopeKey(s) !== here);
+  const days = [shiftDate(current.date, -1), shiftDate(current.date, 1)].filter((d) => d >= start && d <= today);
+  return [
+    ...others.map((scope) => ({ scope, date: current.date })),
+    ...days.map((date) => ({ scope: current.scope, date })),
+    ...others.flatMap((scope) => days.map((date) => ({ scope, date }))),
+  ];
+}
+
 const ARCHIVE_LABEL_FMT = new Intl.DateTimeFormat('en-US', {
   timeZone: 'UTC',
   weekday: 'short',
@@ -93,6 +124,16 @@ const ARCHIVE_LABEL_FMT = new Intl.DateTimeFormat('en-US', {
 /** "2026-08-24" → "Mon, Aug 24, 2026" for the archive banner. */
 export function formatDailyDate(date: string): string {
   return ARCHIVE_LABEL_FMT.format(asUtc(date));
+}
+
+/**
+ * What a daily on screen does once the New York date has moved past it. An
+ * unanswered board rolls into the new day. One with a guess on it is held, so
+ * the player finishes it as the day it was. A day picked from the archive stays.
+ */
+export function rolloverFor(board: { shown: string; today: string; pinned: boolean; guessed: boolean }): 'none' | 'hold' | 'roll' {
+  if (board.pinned || board.shown === board.today) return 'none';
+  return board.guessed ? 'hold' : 'roll';
 }
 
 /** Milliseconds until the next 00:00:00 in America/New_York. */
@@ -149,6 +190,46 @@ export function loadDailyResult(scope: DailyScope, date: string): DailyResult | 
   } catch { return null; }
 }
 
-export function saveDailyResult(scope: DailyScope, date: string, result: DailyResult): void {
-  setStorage(dailyStorageKey(scope, date), JSON.stringify(result));
+/**
+ * Whether a saved result is for the song on the board. One saved for another
+ * song would show a puzzle the player never answered as solved. A past day that
+ * counts toward stats is kept regardless, since replaying it would overwrite it
+ * with an archive play.
+ */
+export function resultFitsLine(result: DailyResult, songId: string, archive: boolean): boolean {
+  return result.songId === songId || (archive && !result.archive);
+}
+
+export function saveDailyResult(scope: DailyScope, date: string, result: DailyResult): boolean {
+  return setStorage(dailyStorageKey(scope, date), JSON.stringify(result));
+}
+
+/** Guesses on dailies not finished yet, so a reload can't hand them back. Kept
+ *  apart from the results, which stats, streaks and the stats dialog count. */
+const OPEN_KEY = 'bubudle-open';
+const OPEN_MAX = 30;
+type OpenDailies = Record<string, { songId: string; guesses: string[] }>;
+
+function loadOpen(): OpenDailies {
+  try {
+    const parsed: unknown = JSON.parse(getStorage(OPEN_KEY) ?? '{}');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as OpenDailies : {};
+  } catch { return {}; }
+}
+
+const openKey = (scope: DailyScope, date: string) => `${scopeKey(scope)}|${date}`;
+
+/** Wrong guesses made so far on this daily, if it's still the same song. */
+export function loadOpenGuesses(scope: DailyScope, date: string, songId: string): string[] {
+  const saved = loadOpen()[openKey(scope, date)];
+  if (saved?.songId !== songId || !Array.isArray(saved.guesses)) return [];
+  return saved.guesses.filter((g) => typeof g === 'string' && /^\d+(,\d+)*$/.test(g));
+}
+
+/** Remember the guesses so far; none forgets the daily. Oldest drop off first. */
+export function saveOpenGuesses(scope: DailyScope, date: string, songId: string, guesses: string[]): void {
+  const { [openKey(scope, date)]: _, ...rest } = loadOpen();
+  const entries = Object.entries(rest);
+  if (guesses.length) entries.push([openKey(scope, date), { songId, guesses }]);
+  setStorage(OPEN_KEY, JSON.stringify(Object.fromEntries(entries.slice(-OPEN_MAX))));
 }
